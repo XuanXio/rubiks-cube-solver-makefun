@@ -3,8 +3,12 @@
 // 2013-2017 Petri Lehtinen <petri@digip.org>", "Copyright (c) 2018 Ludovic Fernandez"), ported to an ES module on
 // typed arrays, with one change of driver: solve() keeps searching after its first solution for shorter ones, as
 // Kociemba's own Cube Explorer does, until a node budget is spent. Deterministic: it counts nodes, never the clock.
+// Two improvements over the cubejs port, re-implemented here from min2phase's published ideas (not copied code):
+// phase 1's lower bound is the max of three pruning tables — the two slice tables plus a joint TwistFlip table
+// (twist x flip, built by queue BFS at init) — and the hot loop is restructured (cached phase-2 bound,
+// short-circuit phase-1 bound, precomputed slice move table).
 //
-//   initTables()                                     builds the tables once (about a second)
+//   initTables()                                     builds the tables once (about two seconds)
 //   solve(cube, {maxLength, nodes, first})           {moves, nodes}: the shortest solution it found within maxLength
 //                                                    moves and `nodes` search nodes; with `first`, the first one
 
@@ -284,12 +288,44 @@ export function initTables() {
     const c = ((i / 2 / N_SLICE2) | 0);
     return (T.URFtoDLF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
+  // TwistFlip: joint (twist, flip) pruning table (min2phase's "huge" table idea, raw coords here:
+  // 2187 x 2048). Its distance is a lower bound on phase-1 moves from the orientation state alone,
+  // and max(sliceTwist, sliceFlip, twistFlip) is tighter than the first two alone.
+  // Built by queue BFS over index twist*2048+flip using the twist/flip move tables.
+  {
+    const N = N_TWIST * N_FLIP;
+    const tf = new Uint8Array(N).fill(255);
+    tf[0] = 0;
+    const q = new Int32Array(N);
+    let qh = 0, qt = 0;
+    q[qt++] = 0;
+    let depth = 0;
+    while (qh < qt) {
+      const levelEnd = qt;
+      depth++;
+      for (; qh < levelEnd; qh++) {
+        const idx = q[qh];
+        const tw = (idx / N_FLIP) | 0;
+        const fl = idx % N_FLIP;
+        const twBase = tw * 18, flBase = fl * 18;
+        for (let m = 0; m < 18; m++) {
+          const j = T.twist[twBase + m] * N_FLIP + T.flip[flBase + m];
+          if (tf[j] === 255) { tf[j] = depth; q[qt++] = j; }
+        }
+      }
+      if (depth > 20) break;
+    }
+    T.twistFlip = tf;
+  }
   T.sliceURtoDFParity = pruningTable(N_SLICE2 * N_URtoDF * N_PARITY, MOVES2, (i, m) => {
     const parity = i % 2;
     const slice = ((i / 2) | 0) % N_SLICE2;
     const c = ((i / 2 / N_SLICE2) | 0);
     return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
+  // Slice-only move table: slice' for a slice coordinate (avoids a divide + big index per phase-1 node).
+  T.sliceMove = new Int16Array(N_SLICE1 * 18);
+  for (let sl = 0; sl < N_SLICE1; sl++) for (let m = 0; m < 18; m++) T.sliceMove[sl * 18 + m] = (T.FRtoBR[sl * 24 * 18 + m] / 24) | 0;
   T.ready = true;
 }
 
@@ -318,22 +354,38 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
   let spent = 0;
   let stop = false;
 
-  const dist1 = (flip, twist, slice) => Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
-  const dist2 = (urtodf, urftodlf, frtobr, parity) =>
-    Math.max(T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity], T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity]);
+  const flipT = T.flip, twistT = T.twist, sliceMoveT = T.sliceMove;
+  const sliceFlipT = T.sliceFlip, sliceTwistT = T.sliceTwist, twistFlipT = T.twistFlip;
+  const urtodfT = T.URtoDF, urftodlfT = T.URFtoDLF, frtobrT = T.FRtoBR;
+  const sliceURtoDFParityT = T.sliceURtoDFParity, sliceURFtoDLFParityT = T.sliceURFtoDLFParity;
+  // dist1 only ever compared against a bound (or 0): short-circuit the TwistFlip lookup when a slice table already exceeds it.
+  const dist1gt = (flip, twist, slice, togo) => {
+    const a = sliceFlipT[N_SLICE1 * flip + slice];
+    if (a > togo) return true;
+    const b = sliceTwistT[N_SLICE1 * twist + slice];
+    if (b > togo) return true;
+    return twistFlipT[twist * N_FLIP + flip] > togo;
+  };
+  const dist1is0 = (flip, twist, slice) => sliceFlipT[N_SLICE1 * flip + slice] === 0 && sliceTwistT[N_SLICE1 * twist + slice] === 0 && twistFlipT[twist * N_FLIP + flip] === 0;
+  const dist2 = (urtodf, urftodlf, frtobr, parity) => {
+    const a = sliceURtoDFParityT[(N_SLICE2 * urtodf + frtobr) * 2 + parity];
+    const b = sliceURFtoDLFParityT[(N_SLICE2 * urftodlf + frtobr) * 2 + parity];
+    return a > b ? a : b;
+  };
 
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
     if (++spent > nodes) {
       stop = true;
       return false;
     }
-    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
-    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
+    const d2 = dist2(urtodf, urftodlf, frtobr, parity);
+    if (togo === 0) return d2 === 0;
+    if (d2 > togo) return false;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
+      if (phase2(depth + 1, togo - 1, urtodfT[urtodf * 18 + m], urftodlfT[urftodlf * 18 + m], frtobrT[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
       if (stop) return false;
     }
     return false;
@@ -347,8 +399,8 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
     let ubtodf = ubtodf0;
     for (let i = 0; i < d1; i++) {
       const m = path[i];
-      urftodlf = T.URFtoDLF[urftodlf * 18 + m];
-      frtobr = T.FRtoBR[frtobr * 18 + m];
+      urftodlf = urftodlfT[urftodlf * 18 + m];
+      frtobr = frtobrT[frtobr * 18 + m];
       parity = PARITY_MOVE[parity][m];
       urtoul = T.URtoUL[urtoul * 18 + m];
       ubtodf = T.UBtoDF[ubtodf * 18 + m];
@@ -373,15 +425,15 @@ export function solve(cube, { maxLength = 22, nodes = Infinity, first = false } 
       return;
     }
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (dist1is0(flip, twist, slice) && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (dist1gt(flip, twist, slice, togo)) return;
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      phase1(depth + 1, togo - 1, flipT[flip * 18 + m], twistT[twist * 18 + m], sliceMoveT[slice * 18 + m], (m / 3) | 0);
       if (stop) return;
     }
   }
